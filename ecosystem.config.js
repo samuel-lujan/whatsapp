@@ -3,15 +3,17 @@ module.exports = {
     {
       name: 'whatsapp-develop',
       script: 'bash',
-      args: '-c "nice -n 5 npm start"',
+      // `exec` até o Node: o pm2 mede a memória do processo que ele mesmo abriu. Com `npm start` ele
+      // media o npm, e o max_memory_restart nunca disparava.
+      // O Node 24 é só deste serviço; se a pasta não existir, vale o Node do PATH.
+      args: '-c "export PATH=/root/.nvm/versions/node/v24.23.0/bin:$PATH; exec nice -n 5 node --import tsx ./app/index.ts"',
 
       env: {
         PORT: 8081,
         NODE_ENV: 'production',
-        // Mantém o heap do V8 abaixo do max_memory_restart do pm2, para que um
-        // vazamento (ex: baileys/makeMutex) gere um restart controlado em vez
-        // de um crash por OOM que derruba todas as sessões de uma vez.
-        NODE_OPTIONS: '--max-old-space-size=3584'
+        // Fica acima do max_memory_restart: quem age primeiro é o restart controlado do pm2. O
+        // heap é só a última barreira, porque estourá-lo aborta o processo sem encerrar nada.
+        NODE_OPTIONS: '--max-old-space-size=2048'
       },
 
       instances: 1,
@@ -20,7 +22,7 @@ module.exports = {
       autorestart: true,
       watch: false,
 
-      max_memory_restart: '4G',
+      max_memory_restart: '1500M',
 
       min_uptime: '120s',
       max_restarts: 10,
