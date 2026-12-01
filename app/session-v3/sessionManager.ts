@@ -3,7 +3,7 @@ import fs from "fs";
 import { Session } from "./session";
 import { HealthResult } from "../types";
 import { server } from "../logging";
-import { BAILEYS_AUTH_DIR } from "./constants";
+import { BAILEYS_AUTH_DIR, BOOT_LOAD } from "./constants";
 
 class SessionManager {
     static instance: SessionManager;
@@ -18,13 +18,23 @@ class SessionManager {
     }
 
     async setup(): Promise<void> {
-        const activeSessions = await this.listClientFolders();
+        const activeSessions = await this.listRegisteredFolders();
         server.log(
             `[v3] Sessões encontradas: ${activeSessions.length > 0 ? activeSessions.join(", ") : "Nenhuma"}`,
         );
 
-        const valid = activeSessions.filter((name): name is string => Boolean(name));
-        for (const name of valid) {
+        for (const [index, name] of activeSessions.entries()) {
+            const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
+            if (rssMb > BOOT_LOAD.maxRssMb) {
+                server.error(
+                    `❌ [v3] Carga interrompida com ${rssMb} MB em uso. Faltaram: ${activeSessions.slice(index).join(", ")}`,
+                    "SETUP",
+                    "setup",
+                    new Error("Memória acima do limite na carga de sessões"),
+                );
+                return;
+            }
+
             // Uma sessão com erro não pode impedir que as seguintes sejam carregadas
             try {
                 await this.loadSession(name);
@@ -36,9 +46,23 @@ class SessionManager {
                     error,
                 );
             }
-            await new Promise((resolve) => setTimeout(resolve, 8000));
+            await this._waitUntilSettled(name);
+            server.log(
+                `[v3] ${name}: ${this.sessions[name]?.ready ? "conectada" : "ainda não conectou"} ` +
+                    `(${index + 1}/${activeSessions.length}, ${Math.round(process.memoryUsage().rss / 1024 / 1024)} MB)`,
+            );
+            await new Promise((resolve) => setTimeout(resolve, BOOT_LOAD.intervalMs));
         }
+    }
 
+    // Espera a sessão conectar ou falhar antes de seguir para a próxima
+    private async _waitUntilSettled(name: string): Promise<void> {
+        const deadline = Date.now() + BOOT_LOAD.readyTimeoutMs;
+        while (Date.now() < deadline) {
+            const session = this.sessions[name];
+            if (!session || session.ready || !session.connecting) return;
+            await new Promise((resolve) => setTimeout(resolve, 500));
+        }
     }
 
     getSessions(): Record<string, Session> {
@@ -46,9 +70,10 @@ class SessionManager {
     }
 
     async loadSession(name: string): Promise<void> {
-        const existing = this.sessions[name];
-        if (existing?.ready) {
-            server.log(`[v3] Sessão ${name} já está pronta, ignorando`);
+        // Substituir uma sessão viva deixaria o socket dela aberto sem dono. Se ela caiu, a própria
+        // rotina de reconexão cuida.
+        if (this.sessions[name]) {
+            server.log(`[v3] Sessão ${name} já está na memória, ignorando`);
             return;
         }
 
@@ -107,7 +132,10 @@ class SessionManager {
         }
     }
 
-    async removeSession(name: string): Promise<void> {
+    // Com `session`, só remove se ainda for a mesma instância: outra com o mesmo nome pode ter
+    // sido criada no meio tempo.
+    async removeSession(name: string, session?: Session): Promise<void> {
+        if (session && this.sessions[name] !== session) return;
         delete this.sessions[name];
     }
 
@@ -130,6 +158,23 @@ class SessionManager {
         return entries
             .filter((e) => e.isDirectory() && e.name.startsWith("session-"))
             .map((e) => e.name.replace("session-", ""));
+    }
+
+    // Só as pastas com aparelho pareado. Carregar as vazias no boot faria cada uma ficar gerando
+    // QR Code que ninguém vai ler.
+    async listRegisteredFolders(): Promise<string[]> {
+        const names = await this.listClientFolders();
+        const registered: string[] = [];
+        for (const name of names) {
+            const file = path.resolve(process.cwd(), BAILEYS_AUTH_DIR, `session-${name}`, "creds.json");
+            try {
+                const creds = JSON.parse(await fs.promises.readFile(file, "utf8"));
+                if (creds.me) registered.push(name);
+            } catch {
+                // sem creds.json, ou ilegível: precisa de novo QR Code
+            }
+        }
+        return registered;
     }
 
     async verifySessionHealth(companySlug: string): Promise<HealthResult> {

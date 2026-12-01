@@ -1,6 +1,7 @@
 import makeWASocket, {
     useMultiFileAuthState,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     DisconnectReason,
     WASocket,
     WAVersion,
@@ -12,20 +13,37 @@ import path from "path";
 import fs from "fs";
 import qrcode from "qrcode";
 import pino from "pino";
-import { Logger } from "../logging";
+import { Logger, server } from "../logging";
 import { ContactInfo, MessageData } from "../types";
-import { BAILEYS_AUTH_DIR, DISCONNECT_REASON_LABELS, PERMANENT_DISCONNECT_CODES } from "./constants";
+import {
+    BAILEYS_AUTH_DIR,
+    CLIENT_OUTDATED_CODE,
+    DISCONNECT_REASON_LABELS,
+    PERMANENT_DISCONNECT_CODES,
+} from "./constants";
 import { safeDestroyClient, scheduleReconnect } from "./service";
 
 let _cachedVersion: { version: WAVersion; expiresAt: number } | null = null;
 
+const LIVE_VERSION_TTL_MS = 60 * 60 * 1000;
+const FALLBACK_VERSION_TTL_MS = 5 * 60 * 1000;
+
+// A versão vem do próprio WhatsApp Web. fetchLatestBaileysVersion lê uma constante do repositório
+// da Baileys, que pode ficar meses atrasada: quando o WhatsApp deixa de aceitá-la, toda conexão
+// fecha com 405 e nenhuma sessão volta. Ela fica só como reserva, com cache curto para a versão
+// certa ser buscada de novo logo.
 async function getWAVersion(): Promise<WAVersion> {
     const now = Date.now();
     if (_cachedVersion && now < _cachedVersion.expiresAt) {
         return _cachedVersion.version;
     }
-    const { version } = await fetchLatestBaileysVersion();
-    _cachedVersion = { version, expiresAt: now + 60 * 60 * 1000 };
+    const live = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) });
+    const { version } = live.isLatest ? live : await fetchLatestBaileysVersion();
+    const ttl = live.isLatest ? LIVE_VERSION_TTL_MS : FALLBACK_VERSION_TTL_MS;
+    _cachedVersion = { version, expiresAt: now + ttl };
+    server.log(
+        `[v3] Versão do WhatsApp Web: ${version.join(".")} (${live.isLatest ? "WhatsApp Web" : "reserva da Baileys"})`,
+    );
     return version;
 }
 
@@ -52,6 +70,8 @@ export class Session {
     ready: boolean = false;
     connecting: boolean = true;
     destroying: boolean = false;
+    // Já tem credencial de um aparelho pareado: reconecta sem precisar de novo QR Code
+    registered: boolean = false;
     reconnectAttempts: number = 0;
     reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     lastDisconnectTime: number | null = null;
@@ -70,6 +90,28 @@ export class Session {
         await this._createSocket();
     }
 
+    // Troca o socket mantendo a mesma Session. Criar uma Session nova a cada tentativa zerava o
+    // contador de tentativas e deixava a anterior presa na memória.
+    async reconnect(): Promise<void> {
+        this.connecting = true;
+        this.closeSocket();
+        await this._createSocket();
+    }
+
+    // Solta o socket antes de fechá-lo: o evento de close que ele emite depois não pode agendar
+    // reconexão nem apagar a credencial de uma sessão que já foi trocada.
+    closeSocket(): void {
+        const sock = this.sock;
+        this.sock = null;
+        this.ready = false;
+        if (!sock) return;
+        try {
+            Promise.resolve(sock.end(undefined)).catch(() => {});
+        } catch (e: any) {
+            this.logger.log(`sock.end() falhou: ${e.message}`, "DESTROY");
+        }
+    }
+
     private async _createSocket(): Promise<void> {
         const folder = path.resolve(process.cwd(), BAILEYS_AUTH_DIR, `session-${this.name}`);
         await fs.promises.mkdir(folder, { recursive: true });
@@ -77,7 +119,12 @@ export class Session {
         const { state, saveCreds } = await useMultiFileAuthState(folder);
         const version = await getWAVersion();
 
-        this.sock = makeWASocket({
+        // A sessão pode ter sido destruída enquanto a credencial e a versão eram carregadas
+        if (this.destroying) return;
+
+        this.registered = Boolean(state.creds.me);
+
+        const sock = makeWASocket({
             version,
             auth: state,
             printQRInTerminal: false,
@@ -89,10 +136,15 @@ export class Session {
             markOnlineOnConnect: false,
         });
 
-        // CRÍTICO: persiste auth no disco a cada atualização
-        this.sock.ev.on("creds.update", saveCreds);
+        this.sock = sock;
 
-        this.sock.ev.on("connection.update", async (update) => {
+        // CRÍTICO: persiste auth no disco a cada atualização
+        sock.ev.on("creds.update", saveCreds);
+
+        sock.ev.on("connection.update", async (update) => {
+            // Evento de um socket que já foi trocado ou descartado
+            if (this.sock !== sock) return;
+
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
@@ -107,6 +159,7 @@ export class Session {
             if (connection === "open") {
                 this.ready = true;
                 this.connecting = false;
+                this.registered = true;
                 this.qrCode = null;
                 this.reconnectAttempts = 0;
                 if (this.reconnectTimer) {
@@ -118,6 +171,7 @@ export class Session {
 
             if (connection === "close") {
                 this.ready = false;
+                this.connecting = false;
                 this.qrCode = null;
                 const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
                 this.lastDisconnectTime = Date.now();
@@ -128,6 +182,10 @@ export class Session {
                     `Conexão fechada. Código: ${statusCode ?? "?"} (${reasonLabel})`,
                     "onDISCONNECTED",
                 );
+
+                if (statusCode === CLIENT_OUTDATED_CODE) {
+                    _cachedVersion = null;
+                }
 
                 const isPermanent = PERMANENT_DISCONNECT_CODES.includes(statusCode);
 
