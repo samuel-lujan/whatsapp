@@ -16,23 +16,28 @@ export function getSession(name: string): Session | null {
 export async function waitForQrCode(session: Session, timeout = QR_TIMEOUT_MS): Promise<void> {
     const logger: Logger = session.logger;
     return new Promise((resolve, reject) => {
+        // Todo desfecho precisa parar os dois timers: o intervalo esquecido segurava a sessão
+        // inteira na memória para sempre.
+        const finish = (error?: Error) => {
+            clearTimeout(timeoutId);
+            clearInterval(interval);
+            error ? reject(error) : resolve();
+        };
+
         const timeoutId = setTimeout(() => {
             logger.log(`Timeout ao aguardar QR Code após ${timeout / 1000}s`, "QR_CODE");
-            reject(new Error(`Timeout ao gerar QR Code para ${session.name}. Tente novamente.`));
+            finish(new Error(`Timeout ao gerar QR Code para ${session.name}. Tente novamente.`));
         }, timeout);
 
         const interval = setInterval(() => {
             if (session.qrCode || session.ready) {
-                clearTimeout(timeoutId);
-                clearInterval(interval);
                 logger.log(`QR Code gerado ou cliente conectado`, "QR_CODE");
-                resolve();
+                finish();
+                return;
             }
 
-            if (!sessionManager.getSession(session.name)) {
-                clearTimeout(timeoutId);
-                clearInterval(interval);
-                reject(new Error(`Sessão ${session.name} foi removida durante a espera`));
+            if (session.destroying) {
+                finish(new Error(`Sessão ${session.name} foi removida durante a espera`));
             }
         }, 1000);
     });
@@ -41,10 +46,7 @@ export async function waitForQrCode(session: Session, timeout = QR_TIMEOUT_MS): 
 export async function safeDestroyClient(session: Session, cleanAuth = false): Promise<void> {
     const tag = "DESTROY";
 
-    if (!session?.sock) {
-        await sessionManager.removeSession(session.name);
-        return;
-    }
+    if (!session) return;
 
     if (session.destroying) {
         session.logger.log(`já está sendo destruído, ignorando`, tag);
@@ -58,12 +60,7 @@ export async function safeDestroyClient(session: Session, cleanAuth = false): Pr
         session.reconnectTimer = null;
     }
 
-    try {
-        session.sock.end(undefined);
-        session.logger.log(`sock.end() ok`, tag);
-    } catch (e: any) {
-        session.logger.log(`sock.end() falhou: ${e.message}`, tag);
-    }
+    session.closeSocket();
 
     if (cleanAuth) {
         const authDir = path.resolve(process.cwd(), BAILEYS_AUTH_DIR, `session-${session.name}`);
@@ -75,7 +72,7 @@ export async function safeDestroyClient(session: Session, cleanAuth = false): Pr
         }
     }
 
-    await sessionManager.removeSession(session.name);
+    await sessionManager.removeSession(session.name, session);
     session.logger.log(`sessão removida da memória`, tag);
 }
 
@@ -108,85 +105,59 @@ export async function deleteSessionByName(name: string): Promise<{ success: bool
 export async function scheduleReconnect(session: Session, reason: string): Promise<void> {
     const tag = "RECONNECT";
 
-    if (!session) return;
+    if (!session || session.destroying) return;
 
     if (session.reconnectTimer) {
         session.logger.log(`reconnect já agendado, ignorando (${reason})`, tag);
         return;
     }
 
-    const attempt = session.reconnectAttempts || 0;
+    const { initialDelayMs, maxDelayMs, maxAttempts, backoffMultiplier, slowDelayMs } = RECONNECT_CONFIG;
+    const attempt = session.reconnectAttempts;
+    const exhausted = attempt >= maxAttempts;
 
-    if (attempt >= RECONNECT_CONFIG.maxAttempts) {
-        session.logger.error(
-            `max tentativas (${RECONNECT_CONFIG.maxAttempts}) atingido, desistindo`,
-            tag,
-            "",
-            new Error(`Sessão ${session.name} desistiu de reconectar após ${RECONNECT_CONFIG.maxAttempts} tentativas (motivo: ${reason})`),
-        );
-        // Destroy the current session tracked in the manager (may differ from the original session object)
-        const current = sessionManager.getSession(session.name);
-        if (current) {
-            await safeDestroyClient(current);
-        }
+    if (exhausted && !session.registered) {
+        session.logger.log(`ninguém leu o QR Code em ${maxAttempts} tentativas, encerrando`, tag);
+        await safeDestroyClient(session);
         return;
     }
 
-    const delay = Math.min(
-        RECONNECT_CONFIG.initialDelayMs * Math.pow(RECONNECT_CONFIG.backoffMultiplier, attempt),
-        RECONNECT_CONFIG.maxDelayMs,
-    );
+    if (attempt === maxAttempts) {
+        session.logger.error(
+            `${maxAttempts} tentativas sem sucesso, seguindo a cada ${slowDelayMs / 60000} min`,
+            tag,
+            "",
+            new Error(`Sessão ${session.name} não reconectou após ${maxAttempts} tentativas (motivo: ${reason})`),
+        );
+    }
+
+    const base = exhausted
+        ? slowDelayMs
+        : Math.min(initialDelayMs * Math.pow(backoffMultiplier, attempt), maxDelayMs);
+    // Espalha as tentativas para as sessões não baterem todas no mesmo instante
+    const delay = Math.round(base * (0.8 + Math.random() * 0.4));
 
     session.logger.log(
-        `tentativa ${attempt + 1}/${RECONNECT_CONFIG.maxAttempts} em ${delay / 1000}s (motivo: ${reason})`,
+        `tentativa ${attempt + 1}${exhausted ? "" : `/${maxAttempts}`} em ${Math.round(delay / 1000)}s (motivo: ${reason})`,
         tag,
     );
-    session.reconnectAttempts = attempt;
+    session.reconnectAttempts = attempt + 1;
 
     session.reconnectTimer = setTimeout(async () => {
         session.reconnectTimer = null;
+        if (session.destroying) return;
 
         try {
-            await safeDestroyClient(session);
-            session.logger.log(`criando sessão nova...`, tag);
-            await createSession(session.name);
-
-            // Poll for connection instead of fixed wait — avoids discarding a session mid-handshake
-            const connected = await _waitForReady(session.name, 30000);
-            if (connected) {
-                const newSession = sessionManager.getSession(session.name);
-                if (newSession) newSession.reconnectAttempts = 0;
-                session.logger.log(`reconectou com sucesso!`, tag);
-                return;
-            }
+            await session.reconnect();
         } catch (err) {
+            session.connecting = false;
             session.logger.log(
                 `falha na tentativa de reconnect: ${err instanceof Error ? err.message : String(err)}`,
                 tag,
             );
+            await scheduleReconnect(session, reason);
         }
-
-        // Increment on this session object to track total attempts across the reconnect cycle
-        session.reconnectAttempts = attempt + 1;
-
-        // Continue with the live session from manager if it exists, otherwise use current object
-        const next = sessionManager.getSession(session.name) ?? session;
-        next.reconnectAttempts = session.reconnectAttempts;
-        await scheduleReconnect(next, reason);
     }, delay);
-}
-
-async function _waitForReady(name: string, timeoutMs: number): Promise<boolean> {
-    const interval = 2000;
-    const deadline = Date.now() + timeoutMs;
-
-    while (Date.now() < deadline) {
-        const s = sessionManager.getSession(name);
-        if (s?.ready) return true;
-        await new Promise<void>((resolve) => setTimeout(resolve, interval));
-    }
-
-    return false;
 }
 
 export async function createSession(name: string): Promise<Session> {
@@ -283,7 +254,8 @@ function _startHealthCheck(): void {
                 !session.connecting &&
                 !session.destroying &&
                 !session.reconnectTimer;
-            const isZombie = !session.sock && !session.destroying;
+            const isZombie =
+                !session.sock && !session.connecting && !session.destroying && !session.reconnectTimer;
 
             if (isGhost || isZombie) {
                 server.log(
